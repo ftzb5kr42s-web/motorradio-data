@@ -1,0 +1,188 @@
+name: Motorradio België
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/belgie.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  controle:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Belgische OSM-gegevens verwerken en controleren
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          sudo apt-get update -qq
+          sudo apt-get install -y osmium-tool
+          python3 -m venv venv
+          source venv/bin/activate
+          python -m pip install osmium
+          cat > import-osm.py <<'END_SCRIPT'
+          #!/usr/bin/env python3
+          """Geofabrik -> static public OSM data files. No cloud credentials or uploads.
+          The isolated static Worker deploy is handled separately after validation.
+          """
+          import argparse, collections, datetime, gzip, hashlib, json, math, os, re, sys, tempfile
+          from pathlib import Path
+          PREFIX='motorradio-speed/v2/'
+          COUNTRIES={'BE':'belgium','NL':'netherlands','LU':'luxembourg','DE':'germany','FR':'france','GB':'united-kingdom'}
+          HIGHWAYS={'motorway','motorway_link','trunk','trunk_link','primary','primary_link','secondary','secondary_link','tertiary','tertiary_link','unclassified','residential','living_street','service','road','track'}
+          def compact(obj): return json.dumps(obj,separators=(',',':'),ensure_ascii=True,sort_keys=True).encode()
+          def digest(data): return hashlib.sha256(data).hexdigest()
+          def cells(a,b):
+              # At most a modest rectangle for each road segment; pad across grid edges.
+              loX, hiX=min(a[0],b[0])-.0007,max(a[0],b[0])+.0007
+              loY, hiY=min(a[1],b[1])-.0004,max(a[1],b[1])+.0004
+              x1,x2=math.floor(loX*40),math.floor(hiX*40)
+              y1,y2=math.floor(loY*40),math.floor(hiY*40)
+              if (x2-x1+1)*(y2-y1+1)>256: raise ValueError('abnormally long segment')
+              for y in range(y1,y2+1):
+                  for x in range(x1,x2+1): yield f'{y}_{x}'
+          def simplify_tags(tags):
+              return {'speed':tags.get('maxspeed'),'forward':tags.get('maxspeed:forward'),'backward':tags.get('maxspeed:backward'),
+                      'conditional':any(k.startswith('maxspeed') and ('conditional' in k or k not in ('maxspeed','maxspeed:forward','maxspeed:backward','maxspeed:type')) for k in tags),
+                      'access':tags.get('motorcycle',tags.get('motor_vehicle',tags.get('vehicle',tags.get('access')))),
+                      'restricted':any(k.startswith(('access:conditional','motorcycle:conditional','motor_vehicle:conditional','vehicle:conditional')) for k in tags)}
+          class Spool:
+              def __init__(self,path):self.path=path;self.handles=collections.OrderedDict();self.segments=0
+              def add(self,a,b,t,way):
+                  if a==b:return
+                  line=compact([*a,*b,t,way])+b'\n'
+                  for key in cells(a,b):
+                      if key not in self.handles:
+                          if len(self.handles)>=64:self.handles.popitem(last=False)[1].close()
+                          self.handles[key]=(self.path/(key+'.ndjson')).open('ab')
+                      self.handles.move_to_end(key);self.handles[key].write(line)
+                  self.segments+=1
+              def close(self):
+                  for f in self.handles.values():f.close()
+                  self.handles.clear()
+          def create_tiles(spool):
+              for f in sorted(spool.glob('*.ndjson')):
+                  tags=[];lookup={};roads=[]
+                  with f.open('rb') as stream:
+                      for line in stream:
+                          row=json.loads(line);t=row[4];key=compact(t)
+                          if key not in lookup:lookup[key]=len(tags);tags.append(t)
+                          roads.append([*row[:4],lookup[key],row[5]])
+                  data=compact({'v':2,'tags':tags,'roads':roads})
+                  blob=gzip.compress(data,compresslevel=5,mtime=0)
+                  if len(data)>2800000 or len(blob)>500000:raise ValueError(f'Tile too large: {f.stem}; abort entire country, retain active data')
+                  yield f.stem,blob
+          def run(args):
+              import osmium
+              ts=datetime.datetime.fromisoformat(args.source_at.replace('Z','+00:00'))
+              if ts.tzinfo is None or abs((datetime.datetime.now(datetime.timezone.utc)-ts).total_seconds())>14*86400:raise ValueError('Source timestamp invalid or outdated')
+              root=Path(args.work);root.mkdir(parents=True,exist_ok=True)
+              with tempfile.TemporaryDirectory(prefix='motorradio-',dir=root) as tmp:
+                  tmp=Path(tmp);spool=Spool(tmp)
+                  class Roads(osmium.SimpleHandler):
+                      def way(self,w):
+                          if w.tags.get('highway') not in HIGHWAYS:return
+                          t=simplify_tags(dict(w.tags));prev=None
+                          for n in w.nodes:
+                              if not n.location.valid():raise ValueError('Missing node location; abort incomplete extract')
+                              pt=(round(n.lon,6),round(n.lat,6))
+                              if prev is not None:spool.add(prev,pt,t,int(w.id))
+                              prev=pt
+                  try: Roads().apply_file(args.pbf,locations=True,idx='sparse_file_array,'+str(tmp/'nodes.idx'))
+                  finally:spool.close()
+                  if spool.segments<1000:raise ValueError('Unexpectedly small country extract')
+                  index=collections.defaultdict(dict);count=0;total=0;packed=tmp/'packed';packed.mkdir()
+                  for key,blob in create_tiles(tmp):
+                      count+=1;total+=len(blob)
+                      if count>min(args.max_tiles,17500) or total>min(args.max_bytes,1073741824):raise ValueError('Explicit country budget exceeded; candidate NOT published')
+                      h=digest(blob);y,x=map(int,key.split('_'));index[f'{y//40}_{x//40}'][key]=h
+                      (packed/(h+'.json.gz')).write_bytes(blob)
+                  if not count:raise ValueError('No tiles')
+                  # Asset tree is a complete deployment, not a series of live edits.
+                  out=Path(args.output).resolve()
+                  if out.exists():raise ValueError('Output directory must not exist')
+                  shards={};index_blobs={}
+                  for key,idx in index.items():
+                      body=compact(idx);h=digest(body);shards[key]=h;index_blobs[h]=body
+                  if sum(1 for _ in packed.iterdir())+len(index_blobs)+4>18000:raise ValueError('Free static asset count exceeded; STOP (no paid upgrade)')
+                  m={'v':2,'country':args.country,'sourceAt':ts.astimezone(datetime.timezone.utc).isoformat(),'tiles':count,'segments':spool.segments,'shards':shards,'source':'OpenStreetMap contributors / Geofabrik','license':'ODbL 1.0'}
+                  out.mkdir(parents=True)
+                  for sub in ('tile','index','active'):(out/PREFIX/sub).mkdir(parents=True,exist_ok=True)
+                  import shutil
+                  for f in packed.iterdir():shutil.copyfile(f,out/PREFIX/'tile'/(f.name.replace('.json.gz','.bin')))
+                  for h,body in index_blobs.items():(out/PREFIX/'index'/(h+'.json')).write_bytes(body)
+                  (out/PREFIX/'active'/(args.country+'.json')).write_bytes(compact(m))
+                  (out/'_headers').write_text('/motorradio-speed/v2/active/*\n  Cache-Control: no-store\n/motorradio-speed/v2/index/*\n  Cache-Control: public, max-age=86400, immutable\n/motorradio-speed/v2/tile/*\n  Cache-Control: public, max-age=86400, immutable\n  Content-Type: application/octet-stream\n')
+                  (out/'LICENSE.txt').write_text('© OpenStreetMap contributors; ODbL 1.0: https://www.openstreetmap.org/copyright\nExtract: Geofabrik https://download.geofabrik.de/europe.html\n')
+                  print(json.dumps({'country':args.country,'tiles':count,'compressedBytes':total,'segments':spool.segments,'staticAssetsBuilt':True}))
+          if __name__=='__main__':
+              p=argparse.ArgumentParser();p.add_argument('country',choices=COUNTRIES);p.add_argument('--pbf',required=True);p.add_argument('--source-at',required=True);p.add_argument('--work',required=True)
+              p.add_argument('--max-tiles',type=int,required=True);p.add_argument('--max-bytes',type=int,required=True);p.add_argument('--output',required=True);run(p.parse_args())
+          END_SCRIPT
+          cat > verify-static.py <<'END_SCRIPT'
+          #!/usr/bin/env python3
+          """Verify complete immutable asset graph and free limits before any cloud deploy."""
+          import sys,json,re,hashlib,gzip,datetime
+          from pathlib import Path
+          P='motorradio-speed/v2'
+          def verify(root,country,now=None):
+              now=now or datetime.datetime.now(datetime.timezone.utc)
+              root=Path(root);files=[f for f in root.rglob('*') if f.is_file()]
+              if len(files)>18000 or any(f.stat().st_size>25*1024*1024 for f in files):raise ValueError('Static free limit exceeded')
+              m=json.loads((root/P/'active'/f'{country}.json').read_text())
+              ts=datetime.datetime.fromisoformat(m['sourceAt'].replace('Z','+00:00'))
+              if m['v']!=2 or m['country']!=country or not 0<= (now-ts).total_seconds()<=14*86400 or m['segments']<1000:raise ValueError('Invalid manifest')
+              if not m['shards'] or len(m['shards'])>1000:raise ValueError('Invalid shards')
+              seen=set();count=0;total=0
+              def load_part(kind,h,ext):
+                  if not re.fullmatch('[a-f0-9]{64}',h):raise ValueError('Bad asset digest')
+                  b=(root/P/kind/(h+ext)).read_bytes()
+                  if hashlib.sha256(b).hexdigest()!=h:raise ValueError('Bad asset digest')
+                  return b
+              for shard,h in m['shards'].items():
+                  if not re.fullmatch(r'-?\d+_-?\d+',shard):raise ValueError('Bad shard coordinate')
+                  idx=json.loads(load_part('index',h,'.json'))
+                  if not idx:raise ValueError('Empty shard')
+                  for key,t in idx.items():
+                      y,x=map(int,key.split('_'))
+                      if f'{y//40}_{x//40}'!=shard:raise ValueError('Tile outside shard')
+                      count+=1
+                      if t in seen:continue
+                      seen.add(t);b=load_part('tile',t,'.bin');total+=len(b)
+                      if len(b)>500000:raise ValueError('Tile too large')
+                      text=gzip.decompress(b)
+                      if len(text)>2800000:raise ValueError('Decompressed limit')
+                      tile=json.loads(text)
+                      if tile['v']!=2 or not tile['roads'] or not tile['tags']:raise ValueError('Invalid tile')
+              if count!=m['tiles'] or count>17500 or total>1073741824:raise ValueError('Manifest or budget mismatch')
+              return {'country':country,'tiles':count,'files':len(files),'compressedBytes':total,'sourceAt':m['sourceAt']}
+          if __name__=='__main__':print(json.dumps(verify(sys.argv[1],sys.argv[2])))
+          END_SCRIPT
+          cat > refresh-country.sh <<'END_SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          COUNTRY="${1:?country required: BE NL LU FR DE GB}"
+          OUT="${2:?new absolute output directory required}"
+          [[ "$OUT" = /* && ! -e "$OUT" ]] || { echo 'Output must be an absent absolute path'; exit 2; }
+          case "$COUNTRY" in BE) slug=belgium;; NL) slug=netherlands;; LU) slug=luxembourg;; DE) slug=germany;; FR) slug=france;; GB) slug=united-kingdom;; *) exit 2;; esac
+          : "${MR_MAX_TILES:=17500}"
+          : "${MR_MAX_BYTES:=536870912}"
+          WORK="$(mktemp -d "${MR_WORK_DIR:-${TMPDIR:-/tmp}}/mr-osm-XXXXXX")"
+          trap 'rm -rf "$WORK"' EXIT
+          cd "$WORK"
+          url="https://download.geofabrik.de/europe/$slug-latest.osm.pbf"
+          curl -fsSL --retry 2 --connect-timeout 15 --max-time 7200 "$url" -o "$slug-latest.osm.pbf"
+          curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$url.md5" -o checksum
+          expected="$(awk 'NR==1 {print $1}' checksum)"
+          [[ "$expected" =~ ^[[:xdigit:]]{32}$ ]]
+          echo "$expected  $slug-latest.osm.pbf" | md5sum -c -
+          source_at="$(osmium fileinfo -g header.option.osmosis_replication_timestamp "$slug-latest.osm.pbf")"
+          [[ -n "$source_at" ]]
+          python3 "$HERE/import-osm.py" "$COUNTRY" --pbf "$slug-latest.osm.pbf" --source-at "$source_at" --work "$WORK" --max-tiles "$MR_MAX_TILES" --max-bytes "$MR_MAX_BYTES" --output "$OUT"
+          END_SCRIPT
+          bash refresh-country.sh BE "$RUNNER_TEMP/mr-output"
+          echo '### België · controle geslaagd indien de stap groen is' >> "$GITHUB_STEP_SUMMARY"
+          python3 verify-static.py "$RUNNER_TEMP/mr-output" BE | tee -a "$GITHUB_STEP_SUMMARY"
