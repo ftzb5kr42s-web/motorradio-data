@@ -3,12 +3,21 @@ on:
   push:
     branches: [main]
     paths: ['.github/workflows/belgie.yml']
+  schedule:
+    - cron: '37 3 * * *'
+      timezone: Europe/Brussels
   workflow_dispatch:
+    inputs:
+      eerste:
+        description: 'Eerste publicatie op een nieuw, leeg data-adres toestaan'
+        type: boolean
+        default: false
+concurrency: motorradio-belgie
 permissions:
   contents: read
 jobs:
   controle:
-    if: github.event.repository.private == false
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.MR_PUBLISH == '1')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -186,3 +195,73 @@ jobs:
           bash refresh-country.sh BE "$RUNNER_TEMP/mr-output"
           echo '### België · controle geslaagd indien de stap groen is' >> "$GITHUB_STEP_SUMMARY"
           python3 verify-static.py "$RUNNER_TEMP/mr-output" BE | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Alleen de Belgische statische data publiceren
+        if: github.event_name != 'push' && vars.MR_PUBLISH == '1'
+        shell: bash
+        env:
+          MR_PUBLISH: '1'
+          MR_ALLOW_FIRST_DEPLOY: ${{ github.event_name == 'workflow_dispatch' && inputs.eerste && '1' || '0' }}
+          MR_DATA_SUBDOMAIN: ${{ vars.MR_DATA_SUBDOMAIN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          cat > deploy-static.sh <<'END_DEPLOY'
+          #!/usr/bin/env bash
+          # Deploy only a complete, validated STATIC assets tree; never the actual Motorradio Worker.
+          set -euo pipefail
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          COUNTRY="${1:?country required}"; OUT="${2:?asset directory required}"
+          case "$COUNTRY" in BE|NL|LU|FR|DE|GB);;*) exit 2;; esac
+          [[ "${MR_PUBLISH:-0}" == 1 ]] || { echo 'Dry-run only: no Cloudflare publication.'; exit 0; }
+          : "${MR_DATA_SUBDOMAIN:?Set the real workers.dev subdomain}"
+          [[ "$MR_DATA_SUBDOMAIN" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || exit 2
+          : "${CLOUDFLARE_ACCOUNT_ID:?Missing account identifier}"
+          : "${CLOUDFLARE_API_TOKEN:?Missing restricted deploy token}"
+          REPORT="$(python3 "$HERE/verify-static.py" "$OUT" "$COUNTRY")"
+          NAME="motorradio-data-$(printf '%s' "$COUNTRY" | tr '[:upper:]' '[:lower:]')"
+          BASE="https://$NAME.$MR_DATA_SUBDOMAIN.workers.dev/motorradio-speed/v2/active/$COUNTRY.json"
+          TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+          # An earlier data manifest is never silently replaced by an older or much smaller one.
+          HTTP="$(curl -sS --max-time 25 -o "$TMP/old.json" -w '%{http_code}' "$BASE" || true)"
+          if [[ "$HTTP" == 200 ]];then
+           set +e
+           python3 - "$TMP/old.json" "$OUT/motorradio-speed/v2/active/$COUNTRY.json" <<'PY'
+          import sys,json,datetime
+          old,new=map(lambda p:json.load(open(p)),sys.argv[1:])
+          def ts(x):return datetime.datetime.fromisoformat(x['sourceAt'].replace('Z','+00:00'))
+          if old.get('v')!=2 or old.get('country')!=new['country']:raise SystemExit('Existing site is not the expected data site; STOP')
+          if ts(old)>ts(new):raise SystemExit('Older data rejected')
+          if ts(old)==ts(new):raise SystemExit(10)
+          if new['segments']<old['segments']*.90 or new['tiles']<old['tiles']*.85:raise SystemExit('Unexpected country shrink; STOP, old deployment retained')
+          PY
+           rc=$?;set -e
+           if [[ $rc == 10 ]];then echo 'Source unchanged; no deployment.';exit 0;elif [[ $rc != 0 ]];then exit $rc;fi
+          elif [[ "${MR_ALLOW_FIRST_DEPLOY:-0}" != 1 || ( "$HTTP" != 404 && "$HTTP" != 000 ) ]];then
+           echo "STOP: old snapshot not confirmed (HTTP $HTTP). Explicit first deployment approval needed."; exit 1
+          fi
+          if [[ "$HTTP" != 200 ]]; then
+           [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || exit 2
+           # First deployment must never overwrite an existing Worker.
+           code="$(curl -sS --max-time 25 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -o "$TMP/check.json" -w '%{http_code}' "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$NAME/settings")"
+           [[ "$code" == 404 ]] || { echo 'STOP: worker exists or account check failed.'; exit 1; }
+          fi
+          # Safe config generated in a new private directory: no application code, no paid features.
+          python3 - "$TMP/wrangler.json" "$OUT" "$NAME" <<'PY'
+          import json,sys,os
+          p,out,name=sys.argv[1:];json.dump({'name':name,'compatibility_date':'2025-12-01','workers_dev':True,'assets':{'directory':os.path.abspath(out),'html_handling':'none','not_found_handling':'none'}},open(p,'w'))
+          PY
+          npx --yes wrangler@4 deploy --config "$TMP/wrangler.json" --dry-run --outdir "$TMP/dry"
+          npx --yes wrangler@4 deploy --config "$TMP/wrangler.json"
+          # Verify exact public manifest after the atomic deployment, not merely a success exit code.
+          for i in 1 2 3 4 5; do
+           if curl -fsS --max-time 25 "$BASE?check=$(date +%s)" -o "$TMP/live.json" && cmp -s "$TMP/live.json" "$OUT/motorradio-speed/v2/active/$COUNTRY.json"; then
+             printf '%s\n' "$REPORT"; exit 0
+           fi
+           sleep 5
+          done
+          echo 'STOP: published manifest not verified. Check Worker deployments and retain/rollback previous verified version.';exit 1
+          END_DEPLOY
+          bash deploy-static.sh BE "$RUNNER_TEMP/mr-output"
