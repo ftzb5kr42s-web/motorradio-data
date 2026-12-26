@@ -29,6 +29,20 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -euo pipefail
+          cat > "$RUNNER_TEMP/clean-token.sh" <<'SH'
+          CLOUDFLARE_API_TOKEN="$(python3 - <<'PY'
+          import os,sys,re
+          t=os.environ.get('CLOUDFLARE_API_TOKEN','').strip()
+          t=re.sub(r'^(?:Authorization:\s*)?Bearer\s+', '', t, flags=re.I)
+          if not re.fullmatch(r'[A-Za-z0-9._~+/=-]+',t):
+              sys.exit('STOP: sla uitsluitend het Cloudflare-token op in CLOUDFLARE_API_TOKEN.')
+          print(t)
+          PY
+          )"
+          printf '::add-mask::%s\n' "$CLOUDFLARE_API_TOKEN"
+          export CLOUDFLARE_API_TOKEN
+          SH
+          source "$RUNNER_TEMP/clean-token.sh"
           cat > "$RUNNER_TEMP/check-worker.py" <<'PY'
           import json, os, re, sys, http.client
           account=os.environ.get('CLOUDFLARE_ACCOUNT_ID','')
@@ -307,4 +321,5 @@ jobs:
           done
           echo 'STOP: published manifest not verified. Check Worker deployments and retain/rollback previous verified version.';exit 1
           END_DEPLOY
+          source "$RUNNER_TEMP/clean-token.sh"
           bash deploy-static.sh BE "$RUNNER_TEMP/mr-output"
