@@ -33,6 +33,10 @@ jobs:
           CLOUDFLARE_API_TOKEN="$(python3 - <<'PY'
           import os,sys,re
           t=os.environ.get('CLOUDFLARE_API_TOKEN','').strip()
+          # Accept a single quoted Bearer header from the Cloudflare verification example as inert text.
+          headers=re.findall(r"""["']Authorization:[ \t]*Bearer[ \t]+([A-Za-z0-9._~+/=-]{30,256})["']""",t,re.I)
+          if len(headers)==1 and t.startswith('curl ') and 'https://api.cloudflare.com/client/v4/user/tokens/verify' in t:
+              t=headers[0]
           t=re.sub(r'^(?:Authorization:\s*)?Bearer\s+', '', t, flags=re.I)
           if not re.fullmatch(r'[A-Za-z0-9._~+/=-]+',t):
               sys.exit('STOP: sla uitsluitend het Cloudflare-token op in CLOUDFLARE_API_TOKEN.')
