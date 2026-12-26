@@ -21,6 +21,49 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      - name: Cloudflare-toegang controleren zonder iets te wijzigen
+        if: vars.MR_PUBLISH == '1'
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/check-worker.py" <<'PY'
+          import json, os, re, sys, http.client
+          account=os.environ.get('CLOUDFLARE_ACCOUNT_ID','')
+          token=os.environ.get('CLOUDFLARE_API_TOKEN','')
+          if not re.fullmatch('[a-f0-9]{32}',account): sys.exit('STOP: controleer CLOUDFLARE_ACCOUNT_ID.')
+          if not token or any(x.isspace() for x in token): sys.exit('STOP: token ontbreekt of bevat spaties.')
+          def read(path):
+              c=http.client.HTTPSConnection('api.cloudflare.com',timeout=25)
+              try:
+                  c.request('GET','/client/v4/accounts/'+account+'/workers/'+path,headers={'Authorization':'Bearer '+token})
+                  r=c.getresponse()
+                  data=json.loads(r.read())
+              except Exception:
+                  sys.exit('STOP: Cloudflare niet bereikbaar of geen JSON.')
+              finally: c.close()
+              if r.status!=200 or data.get('success') is not True:
+                  codes=[x.get('code') for x in data.get('errors',[]) if type(x.get('code')) is int]
+                  sys.exit(f'STOP: Cloudflare HTTP {r.status}, foutcodes {codes}. Controleer account en token.')
+              return data
+          def check(data):
+              items=data.get('result')
+              if not isinstance(items,list) or not items or not all(isinstance(x,dict) and x.get('id') for x in items):
+                  sys.exit('STOP: geen geldige lijst met Workers.')
+              info=data.get('result_info') or {}
+              if info.get('total_pages',1)>1 or info.get('total_count',len(items))!=len(items) or info.get('cursors',{}).get('after'):
+                  sys.exit('STOP: onvolledige lijst met Workers.')
+              ids={x['id'] for x in items}
+              if 'motoradio-test' not in ids: sys.exit('STOP: bestaande app niet gevonden in dit account.')
+              exists='motorradio-data-be' in ids
+              print('Cloudflare bereikbaar. Data-Worker '+('bestaat al.' if exists else 'is vrij.'))
+              if exists and '--first' in sys.argv: sys.exit('STOP: bestaande Worker blijft behouden.')
+          if __name__=='__main__': check(read('scripts'))
+          PY
+          python3 "$RUNNER_TEMP/check-worker.py"
+
       - name: Belgische OSM-gegevens verwerken en controleren
         shell: bash
         run: |
@@ -245,8 +288,8 @@ jobs:
           if [[ "$HTTP" != 200 ]]; then
            [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] || exit 2
            # First deployment must never overwrite an existing Worker.
-           code="$(curl -sS --max-time 25 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -o "$TMP/check.json" -w '%{http_code}' "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$NAME/settings")"
-           [[ "$code" == 404 ]] || { echo 'STOP: worker exists or account check failed.'; exit 1; }
+           [[ "$NAME" == motorradio-data-be ]] || exit 2
+           python3 "$RUNNER_TEMP/check-worker.py" --first
           fi
           # Safe config generated in a new private directory: no application code, no paid features.
           python3 - "$TMP/wrangler.json" "$OUT" "$NAME" <<'PY'
