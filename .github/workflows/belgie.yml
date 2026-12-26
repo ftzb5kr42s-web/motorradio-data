@@ -183,8 +183,8 @@ jobs:
           trap 'rm -rf "$WORK"' EXIT
           cd "$WORK"
           url="https://download.geofabrik.de/europe/$slug-latest.osm.pbf"
-          curl -fsSL --retry 2 --connect-timeout 15 --max-time 7200 "$url" -o "$slug-latest.osm.pbf"
-          curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$url.md5" -o checksum
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 20 --retry-max-time 300 --connect-timeout 15 --max-time 7200 "$url" -o "$slug-latest.osm.pbf"
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 20 --retry-max-time 300 --connect-timeout 15 --max-time 60 "$url.md5" -o checksum
           expected="$(awk 'NR==1 {print $1}' checksum)"
           [[ "$expected" =~ ^[[:xdigit:]]{32}$ ]]
           echo "$expected  $slug-latest.osm.pbf" | md5sum -c -
